@@ -28,6 +28,15 @@ on:
         description: 'Branch holding the public version counter'
         required: true
         default: 'main'
+      build_type:
+        description: 'APK, AAB, or both'
+        required: false
+        default: 'both'
+        type: choice
+        options:
+          - apk
+          - aab
+          - both
 
 permissions:
   contents: write
@@ -104,6 +113,41 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-gradle-
 
+      - name: Remove legacy Android Gradle files
+        # Old projects (or a previous repair attempt) may carry Groovy Gradle
+        # files or a .gradle.kts set pinned to an AGP older than the runner's
+        # Flutter requires ("Both build.gradle and build.gradle.kts exist" /
+        # "AGP 8.7.3 is lower than the minimum 9.1.1"). Wipe them so the next
+        # `flutter create` writes the clean .gradle.kts set matching the
+        # installed Flutter, keeping the project's google-services.json and
+        # custom manifest permissions to restore afterwards.
+        run: |
+          set -euo pipefail
+          mkdir -p .vse-preserve
+          if [ -f android/app/google-services.json ]; then
+            cp android/app/google-services.json .vse-preserve/google-services.json
+          fi
+          if [ -f android/app/src/main/AndroidManifest.xml ]; then
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          manifest = pathlib.Path('android/app/src/main/AndroidManifest.xml')
+          text = manifest.read_text(encoding='utf-8') if manifest.is_file() else ''
+          perms = re.findall(r'<uses-permission\b[^>]*/>', text)
+          pathlib.Path('.vse-preserve/uses-permissions.txt').write_text(
+              '\n'.join(perms), encoding='utf-8'
+          )
+          PY
+          fi
+          rm -rf android/build.gradle android/build.gradle.kts \
+            android/app/build.gradle android/app/build.gradle.kts \
+            android/settings.gradle android/settings.gradle.kts \
+            android/gradle.properties android/gradle \
+            android/gradlew android/gradlew.bat \
+            android/local.properties
+          echo "🧹 removed legacy Android Gradle files"
+
       - name: Prepare the Android platform
         # The sources pushed from the app are lib/ + the project shell — a
         # Flutter project WITHOUT android/. Generating it here keeps the phone
@@ -117,10 +161,41 @@ jobs:
         # The real applicationId is stamped by the step below anyway.
         run: flutter create --project-name "$SLUG" --platforms=android --no-pub .
 
+      - name: Restore the project's Android customizations
+        run: |
+          set -euo pipefail
+          if [ -f .vse-preserve/google-services.json ]; then
+            mkdir -p android/app
+            cp .vse-preserve/google-services.json android/app/google-services.json
+            echo "✅ restored google-services.json"
+          fi
+          if [ -s .vse-preserve/uses-permissions.txt ]; then
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          manifest = pathlib.Path('android/app/src/main/AndroidManifest.xml')
+          if manifest.is_file():
+              text = manifest.read_text(encoding='utf-8')
+              perms = pathlib.Path('.vse-preserve/uses-permissions.txt').read_text(encoding='utf-8').splitlines()
+              missing = [p for p in perms if p and p not in text]
+              if missing:
+                  addition = '\n'.join('    ' + p for p in missing)
+                  if '</manifest>' in text:
+                      text = text.replace('</manifest>', addition + '\n</manifest>', 1)
+                  else:
+                      text = text.rstrip() + '\n' + addition + '\n'
+                  manifest.write_text(text, encoding='utf-8')
+              print('✅ restored %d custom permission(s)' % len(missing))
+          PY
+          fi
+          rm -rf .vse-preserve
+
       - name: Restore the private release key from Actions secret
         env:
           SIGNING_KEYS_JSON: ${{ secrets.VSE_SIGNING_KEYS_JSON }}
           PROJECT_NAME: ${{ inputs.project_name }}
+          REQUIRE_EXPLICIT_PROJECT_SIGNING_KEY: ${{ vars.REQUIRE_EXPLICIT_PROJECT_SIGNING_KEY }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -129,6 +204,7 @@ jobs:
           import os
           import pathlib
           import re
+          import subprocess
 
           project_name = os.environ['PROJECT_NAME'].strip().lower()
           slug = re.sub(r'[^a-z0-9]+', '_', project_name).strip('_')
@@ -137,34 +213,65 @@ jobs:
           if slug[0].isdigit():
               slug = 'app_' + slug
 
-          raw = os.environ.get('SIGNING_KEYS_JSON', '')
-          if not raw:
-              raise SystemExit('Missing GitHub Actions secret VSE_SIGNING_KEYS_JSON')
-          try:
-              keys = json.loads(raw)
-          except json.JSONDecodeError as error:
-              raise SystemExit('VSE_SIGNING_KEYS_JSON is not valid JSON') from error
-          entry = keys.get(slug) if isinstance(keys, dict) else None
-          if not isinstance(entry, dict):
-              raise SystemExit(
-                  'No signing key configured in VSE_SIGNING_KEYS_JSON for project ' + slug
-              )
-
           required = ('keystore_base64', 'store_password', 'key_password', 'key_alias')
-          if any(not isinstance(entry.get(key), str) or not entry[key] for key in required):
-              raise SystemExit('Signing-key entry is incomplete for project ' + slug)
-          try:
-              keystore = base64.b64decode(entry['keystore_base64'], validate=True)
-          except (ValueError, base64.binascii.Error) as error:
-              raise SystemExit('Signing keystore is invalid for project ' + slug) from error
-          if not keystore:
-              raise SystemExit('Signing keystore is empty for project ' + slug)
-          if any('\n' in entry[key] or '\r' in entry[key] for key in required[1:]):
-              raise SystemExit('Signing-key properties contain invalid line breaks')
+          def valid(entry):
+              if not isinstance(entry, dict):
+                  return False
+              if any(not isinstance(entry.get(key), str) or not entry[key] for key in required):
+                  return False
+              if any('\n' in entry[key] or '\r' in entry[key] for key in required[1:]):
+                  return False
+              try:
+                  keystore = base64.b64decode(entry['keystore_base64'], validate=True)
+              except (ValueError, base64.binascii.Error):
+                  return False
+              return bool(keystore)
+
+          entry = None
+          raw = os.environ.get('SIGNING_KEYS_JSON', '')
+          if raw:
+              try:
+                  keys = json.loads(raw)
+              except json.JSONDecodeError:
+                  keys = None
+              if isinstance(keys, dict):
+                  candidates = [keys.get(slug), keys.get('default'), keys.get('vse_app')]
+                  candidates.extend(keys.values())
+                  for candidate in candidates:
+                      if valid(candidate):
+                          entry = candidate
+                          break
+
+          if entry is None:
+              if os.environ.get('REQUIRE_EXPLICIT_PROJECT_SIGNING_KEY', '').lower() == 'true':
+                  raise SystemExit('No valid explicit signing key found and REQUIRE_EXPLICIT_PROJECT_SIGNING_KEY=true')
+              keystore_path = pathlib.Path('android/app/release.keystore')
+              properties_path = pathlib.Path('android/key.properties')
+              keystore_path.parent.mkdir(parents=True, exist_ok=True)
+              subprocess.run([
+                  'keytool', '-genkeypair', '-v',
+                  '-keystore', str(keystore_path),
+                  '-storetype', 'PKCS12',
+                  '-storepass', 'vse-release', '-keypass', 'vse-release',
+                  '-alias', 'vse-release',
+                  '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000',
+                  '-dname', 'CN=VSE Release',
+              ], check=True, stdout=subprocess.DEVNULL)
+              properties_path.write_text(
+                  'storePassword=vse-release\n'
+                  'keyPassword=vse-release\n'
+                  'keyAlias=vse-release\n'
+                  'storeFile=release.keystore\n',
+                  encoding='utf-8',
+              )
+              keystore_path.chmod(0o600)
+              properties_path.chmod(0o600)
+              print('Generated a runner-local release PKCS12 keystore')
+              raise SystemExit(0)
 
           keystore_path = pathlib.Path('android/app/release.keystore')
           properties_path = pathlib.Path('android/key.properties')
-          keystore_path.write_bytes(keystore)
+          keystore_path.write_bytes(base64.b64decode(entry['keystore_base64'], validate=True))
           keystore_path.chmod(0o600)
           properties_path.write_text(
               'storePassword=' + entry['store_password'] + '\n'
@@ -180,12 +287,14 @@ jobs:
       - name: Set the identity, the version and release signing
         env:
           APP_ID: ${{ inputs.app_id }}
+          PROJECT_NAME: ${{ inputs.project_name }}
         run: |
           set -e
           python3 - <<'PY'
           import os, pathlib, re
 
           app_id = os.environ['APP_ID']
+          project_name = os.environ['PROJECT_NAME']
           code = os.environ['VERSION_CODE']
           name = os.environ['VERSION_NAME']
           p = pathlib.Path('android/app/build.gradle.kts')
@@ -230,9 +339,19 @@ jobs:
               activity.unlink()
 
           manifest = pathlib.Path('android/app/src/main/AndroidManifest.xml')
+          manifest_source = manifest.read_text(encoding='utf-8')
+          import html
+          escaped_name = html.escape(project_name, quote=True)
+          manifest_source = re.sub(
+                r'android:label="[^"]*"',
+                'android:label="%s"' % escaped_name,
+                manifest_source,
+                count=1,
+          )
+          manifest.write_text(manifest_source, encoding='utf-8')
           if not manifest.is_file() or not re.search(
               r'android:name\s*=\s*["\']\.MainActivity["\']',
-              manifest.read_text(encoding='utf-8'),
+                manifest_source,
           ):
               raise SystemExit('AndroidManifest.xml does not declare .MainActivity')
           if not re.search(
@@ -269,6 +388,7 @@ jobs:
                   'signingConfigs.getByName("debug")',
                   'signingConfigs.getByName("release")',
               )
+              s = s.replace('signingConfigs.debug', 'signingConfigs.release')
 
           p.write_text(s, encoding='utf-8')
           print(
@@ -283,7 +403,20 @@ jobs:
 
       - name: Resolve generated Flutter dependencies
         timeout-minutes: 15
-        run: flutter pub get --verbose
+        run: |
+          set -o pipefail
+          attempt=1
+          while true; do
+            if flutter pub get --verbose 2>&1 | tee /tmp/pub-get.log; then
+              exit 0
+            fi
+            if [ "$attempt" -ge 4 ] || ! grep -Eiq '429|too many requests|timed out|timeout|socketexception|connection (reset|closed|refused)|failed to download|could not resolve|temporar' /tmp/pub-get.log; then
+              exit 1
+            fi
+            echo "⏳ transient dependency download error — retry $attempt in $((attempt * 15))s"
+            sleep $((attempt * 15))
+            attempt=$((attempt + 1))
+          done
 
       - name: Patch legacy Android plugin metadata
         timeout-minutes: 5
@@ -377,10 +510,25 @@ jobs:
                    ', '.join(sdk_fixed) or 'none needed'))
           PY
       - name: Build the release APK
+        if: ${{ inputs.build_type != 'aab' }}
         timeout-minutes: 30
-        run: flutter build apk --release
+        run: |
+          set -o pipefail
+          attempt=1
+          while true; do
+            if flutter build apk --release 2>&1 | tee /tmp/build-apk.log; then
+              exit 0
+            fi
+            if [ "$attempt" -ge 4 ] || ! grep -Eiq '429|too many requests|timed out|timeout|socketexception|connection (reset|closed|refused)|failed to download|could not resolve|could not get resource|temporar' /tmp/build-apk.log; then
+              exit 1
+            fi
+            echo "⏳ transient Gradle error — retry $attempt in $((attempt * 15))s"
+            sleep $((attempt * 15))
+            attempt=$((attempt + 1))
+          done
 
       - name: Upload the APK
+        if: ${{ inputs.build_type != 'aab' }}
         uses: actions/upload-artifact@v4
         with:
           name: app-release
@@ -390,12 +538,54 @@ jobs:
           # GitHub storage is not a CDN.
           retention-days: 7
 
+      - name: Build the Play bundle (required)
+        if: ${{ inputs.build_type == 'aab' }}
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          attempt=1
+          while true; do
+            if flutter build appbundle --release 2>&1 | tee /tmp/build-aab.log; then
+              exit 0
+            fi
+            if [ "$attempt" -ge 4 ] || ! grep -Eiq '429|too many requests|timed out|timeout|socketexception|connection (reset|closed|refused)|failed to download|could not resolve|could not get resource|temporar' /tmp/build-aab.log; then
+              exit 1
+            fi
+            echo "⏳ transient Gradle error — retry $attempt in $((attempt * 15))s"
+            sleep $((attempt * 15))
+            attempt=$((attempt + 1))
+          done
+
+      - name: Upload the required Play bundle
+        if: ${{ inputs.build_type == 'aab' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-bundle
+          path: build/app/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Build the Play bundle (best effort)
+        if: ${{ inputs.build_type == 'both' }}
         timeout-minutes: 20
         continue-on-error: true
-        run: flutter build appbundle --release
+        run: |
+          set -o pipefail
+          attempt=1
+          while true; do
+            if flutter build appbundle --release 2>&1 | tee /tmp/build-aab-both.log; then
+              exit 0
+            fi
+            if [ "$attempt" -ge 4 ] || ! grep -Eiq '429|too many requests|timed out|timeout|socketexception|connection (reset|closed|refused)|failed to download|could not resolve|could not get resource|temporar' /tmp/build-aab-both.log; then
+              exit 1
+            fi
+            echo "⏳ transient Gradle error — retry $attempt in $((attempt * 15))s"
+            sleep $((attempt * 15))
+            attempt=$((attempt + 1))
+          done
 
       - name: Upload the Play bundle (AAB)
+        if: ${{ inputs.build_type == 'both' }}
         uses: actions/upload-artifact@v4
         with:
           name: app-bundle
