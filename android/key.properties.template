@@ -1,0 +1,6 @@
+# Copy this file to android/key.properties and fill your OWN release keystore
+# (the CI auto-signs with a generated keystore when this file is absent).
+storePassword=YOUR_STORE_PASSWORD
+keyPassword=YOUR_KEY_PASSWORD
+keyAlias=YOUR_KEY_ALIAS
+storeFile=release.keystore
